@@ -178,9 +178,8 @@ complete:
   Jaeger/Tempo is in the compose stack.
 - **Request signing (HMAC)** and **secret envelope encryption** are scaffolded but not wired into
   the request path.
-- **Cross-provider failover** — the routing engine supports multi-candidate strategies, but the
-  chat and batch endpoints currently construct only single-candidate (`manual`) policies, so
-  failover across providers isn't reachable through the API yet.
+- **Cross-provider failover** needs a stored multi-provider routing policy. It's covered by unit
+  tests but not yet verified against live providers.
 - **No pricing table is seeded** — the cost engine runs but computes zero cost until a
   `cost.pricing-table` config value is set.
 - **Provider enable/disable and alert-channel management** require the global *Platform Admin*
