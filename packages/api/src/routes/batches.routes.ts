@@ -1,10 +1,10 @@
 import { Router } from "express";
 import { z } from "zod";
-import { ProviderModelNotFoundError } from "@llm-gateway/domain";
-import type { CanonicalRequest, ScheduledRequest, RoutingPolicy, TenantContext } from "@llm-gateway/domain";
+import type { CanonicalRequest, ScheduledRequest, RoutingPolicy, TenantContext, ConfigurationService } from "@llm-gateway/domain";
 import type { DefaultRequestEnrichmentPipeline, StaticProviderCatalog } from "@llm-gateway/application";
 import type { RedisRequestScheduler } from "@llm-gateway/adapters-redis";
 import type { PrismaBatchRequestRepository } from "@llm-gateway/adapters-postgres";
+import { resolveRoutingPolicy } from "./resolve-routing-policy.js";
 
 const messageSchema = z.object({
   role: z.enum(["system", "user", "assistant"]),
@@ -13,7 +13,8 @@ const messageSchema = z.object({
 
 // Exported for the OpenAPI generator.
 export const createBatchRequestSchema = z.object({
-  provider: z.string().min(1),
+  // Omitted → the tenant's stored routing policy (any type, so failover applies to batches too).
+  provider: z.string().min(1).optional(),
   model: z.string().min(1),
   messages: z.array(messageSchema).min(1),
   temperature: z.number().min(0).max(2).optional(),
@@ -30,6 +31,7 @@ export function createBatchesRouter(
   enrichmentPipeline: DefaultRequestEnrichmentPipeline,
   requestScheduler: RedisRequestScheduler,
   batchRequestRepository: PrismaBatchRequestRepository,
+  configurationService: ConfigurationService,
 ): Router {
   const router = Router();
 
@@ -45,20 +47,22 @@ export function createBatchesRouter(
     }
     const { provider, model, messages, temperature, maxOutputTokens, webhookUrl, requestClass } = parsed.data;
 
-    try {
-      providerCatalog.getModel(provider, model);
-    } catch (error) {
-      if (error instanceof ProviderModelNotFoundError) {
-        res.status(400).json({ code: "MODEL_NOT_FOUND", message: error.message });
-        return;
-      }
-      next(error);
-      return;
-    }
-
     const tenant: TenantContext | undefined = req.tenantContext;
     if (!tenant) {
       res.status(401).json({ code: "UNAUTHENTICATED", message: "Authentication required" });
+      return;
+    }
+
+    let routingPolicy: RoutingPolicy;
+    try {
+      const resolved = await resolveRoutingPolicy(provider, model, tenant, configurationService, providerCatalog);
+      if (!resolved.ok) {
+        res.status(resolved.status).json(resolved.body);
+        return;
+      }
+      routingPolicy = resolved.policy;
+    } catch (error) {
+      next(error);
       return;
     }
 
@@ -81,7 +85,6 @@ export function createBatchesRouter(
       return;
     }
 
-    const routingPolicy: RoutingPolicy = { type: "manual", providerId: provider };
     const scheduledRequest: ScheduledRequest = {
       requestClass,
       tenant,

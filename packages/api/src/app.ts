@@ -73,6 +73,7 @@ export function createApp(composition: Composition): Express {
       composition.enrichmentPipeline,
       composition.requestScheduler,
       composition.batchRequestRepository,
+      composition.configurationService,
     ),
   );
 

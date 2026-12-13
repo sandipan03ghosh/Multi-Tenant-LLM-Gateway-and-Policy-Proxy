@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { GatewayError, NoAvailableProviderError, ProviderModelNotFoundError, ConfigurationNotFoundError } from "@llm-gateway/domain";
+import { GatewayError, NoAvailableProviderError } from "@llm-gateway/domain";
 import type { CanonicalRequest, CanonicalStreamEvent, CloseReason, TenantContext, ConfigurationService, RoutingPolicy } from "@llm-gateway/domain";
-import { ROUTING_POLICY_CONFIG_KEY, toTenantScope } from "@llm-gateway/application";
 import type {
   DefaultRoutingEngine,
   StaticProviderCatalog,
@@ -15,6 +14,7 @@ import type {
 import { withSpan, startManualSpan, runInSpanContext, endSpanWithOutcome } from "@llm-gateway/adapters-observability";
 import type { Span } from "@llm-gateway/adapters-observability";
 import { SseStreamTransport } from "../streaming/sse-stream-transport.js";
+import { resolveRoutingPolicy } from "./resolve-routing-policy.js";
 
 const messageSchema = z.object({
   role: z.enum(["system", "user", "assistant"]),
@@ -41,6 +41,7 @@ function toSafeUpstreamStatus(httpStatus: number): number {
 
 // Requires authentication. Routing policy comes from an explicit `provider` field on the request
 // (manual routing) or, when omitted, the tenant's stored RoutingPolicy from ConfigurationService.
+// A stored multi-candidate policy (health_aware, weighted, ...) gives cross-provider failover.
 export function createChatCompletionsRouter(
   routingEngine: DefaultRoutingEngine,
   providerCatalog: StaticProviderCatalog,
@@ -72,51 +73,24 @@ export function createChatCompletionsRouter(
       return;
     }
 
-    // An omitted `provider` falls back to the tenant's stored RoutingPolicy. Restricted to a
-    // stored "manual" policy for now: cost pricing is keyed by providerId:modelId, and a
-    // multi-candidate policy would leave no way to know which provider to bill, since
-    // CanonicalResponse doesn't report which candidate served the request.
     let routingPolicy: RoutingPolicy;
-    let providerId: string;
-    if (requestedProvider) {
-      providerId = requestedProvider;
-      routingPolicy = { type: "manual", providerId };
-    } else {
-      let stored: RoutingPolicy;
-      try {
-        stored = await configurationService.getWithFallback<RoutingPolicy>(ROUTING_POLICY_CONFIG_KEY, toTenantScope(tenant));
-      } catch (error) {
-        if (error instanceof ConfigurationNotFoundError) {
-          res.status(400).json({
-            code: "VALIDATION_FAILED",
-            message: "No provider specified and no routing policy is configured for this tenant",
-          });
-          return;
-        }
-        next(error);
-        return;
-      }
-      if (stored.type !== "manual") {
-        res.status(400).json({
-          code: "VALIDATION_FAILED",
-          message: `The configured routing policy is of type "${stored.type}", which requires an explicit provider on this endpoint today — specify one`,
-        });
-        return;
-      }
-      providerId = stored.providerId;
-      routingPolicy = stored;
-    }
-
     try {
-      providerCatalog.getModel(providerId, model);
-    } catch (error) {
-      if (error instanceof ProviderModelNotFoundError) {
-        res.status(400).json({ code: "MODEL_NOT_FOUND", message: error.message });
+      const resolved = await resolveRoutingPolicy(requestedProvider, model, tenant, configurationService, providerCatalog);
+      if (!resolved.ok) {
+        res.status(resolved.status).json(resolved.body);
         return;
       }
+      routingPolicy = resolved.policy;
+    } catch (error) {
       next(error);
       return;
     }
+    // Span label only — billing uses the providerId the engine stamps on the response.
+    const spanAttributes = {
+      "routing.policy.type": routingPolicy.type,
+      ...(routingPolicy.type === "manual" ? { "provider.id": routingPolicy.providerId } : {}),
+      "llm.model": model,
+    };
 
     // Set by budget.middleware.ts when a BudgetPolicy was in effect; undefined means no policy,
     // so the debit() call below is simply skipped.
@@ -149,11 +123,7 @@ export function createChatCompletionsRouter(
     if (wantsStream) {
       // Started manually because its end point isn't known here — ended inside
       // handleStreamingCompletion's finally block based on the actual closeReason.
-      const span = startManualSpan("chat.completion", {
-        "provider.id": providerId,
-        "llm.model": model,
-        "llm.streaming": true,
-      });
+      const span = startManualSpan("chat.completion", { ...spanAttributes, "llm.streaming": true });
       await runInSpanContext(span, () =>
         handleStreamingCompletion(
           req,
@@ -162,7 +132,6 @@ export function createChatCompletionsRouter(
           routingEngine,
           canonicalRequest,
           routingPolicy,
-          providerId,
           costEngine,
           budgetEnforcer,
           tenant,
@@ -180,7 +149,8 @@ export function createChatCompletionsRouter(
           const response = await routingEngine.route(canonicalRequest, routingPolicy);
           // Priced on the response path using the final TokenUsage, recorded fire-and-forget —
           // recordUsage() never rejects, so a slow ledger write can't delay or fail this response.
-          const breakdown = costEngine.priceRequest(providerId, response.model, response.usage);
+          // Bill the provider that actually served it — may differ from the first candidate after failover.
+          const breakdown = costEngine.priceRequest(response.providerId!, response.model, response.usage);
           void costEngine.recordUsage(tenant, breakdown);
           // Trues up the provisional reservation against the same period it was taken against.
           // Also fire-and-forget safe.
@@ -206,7 +176,7 @@ export function createChatCompletionsRouter(
           next(error);
         }
       },
-      { "provider.id": providerId, "llm.model": model, "llm.streaming": false },
+      { ...spanAttributes, "llm.streaming": false },
     );
   });
 
@@ -229,7 +199,6 @@ async function handleStreamingCompletion(
   routingEngine: DefaultRoutingEngine,
   canonicalRequest: CanonicalRequest,
   routingPolicy: RoutingPolicy,
-  providerId: string,
   costEngine: DefaultCostEngine,
   budgetEnforcer: DefaultBudgetEnforcer,
   tenant: TenantContext,
@@ -297,6 +266,7 @@ async function handleStreamingCompletion(
     // it actually reaches a "done" event with real usage, so there's nothing to price if the
     // stream errors or the client disconnects first.
     let streamedModel: string | undefined;
+    let streamedProviderId: string | undefined;
     try {
       let result = first;
       while (!result.done) {
@@ -310,13 +280,14 @@ async function handleStreamingCompletion(
         transport.send(handle, result.value);
         if (result.value.type === "start") {
           streamedModel = result.value.model;
+          streamedProviderId = result.value.providerId;
         } else if (result.value.type === "error") {
           closeReason = "error";
-        } else if (result.value.type === "done" && streamedModel !== undefined) {
+        } else if (result.value.type === "done" && streamedModel !== undefined && streamedProviderId !== undefined) {
           // Cost is recorded once the final usage figure is known (the "done" event), never
           // estimated mid-stream. Fire-and-forget, after transport.send() has already delivered
           // the event.
-          const breakdown = costEngine.priceRequest(providerId, streamedModel, result.value.usage);
+          const breakdown = costEngine.priceRequest(streamedProviderId, streamedModel, result.value.usage);
           void costEngine.recordUsage(tenant, breakdown);
           if (budgetPeriod) {
             void budgetEnforcer.debit(tenant, breakdown.totalCostMicros, budgetPeriod);

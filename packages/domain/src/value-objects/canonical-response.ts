@@ -17,4 +17,6 @@ export interface CanonicalResponse {
   readonly message: CanonicalMessage;
   readonly usage: TokenUsage;
   readonly finishReason: FinishReason;
+  // Provider that actually served the request — stamped by the routing engine, not adapters.
+  readonly providerId?: string;
 }

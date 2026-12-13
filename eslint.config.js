@@ -21,6 +21,7 @@ export default tseslint.config(
             "prisma.config.ts",
             "packages/admin-web/vite.config.ts",
             "packages/api/scripts/dev-token.ts",
+            "packages/api/scripts/fault-test.ts",
             "packages/api/scripts/generate-openapi.ts",
           ],
         },

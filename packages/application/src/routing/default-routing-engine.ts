@@ -119,7 +119,8 @@ export class DefaultRoutingEngine implements RoutingEngine {
 
         // A real success must reach the caller even if bookkeeping is down — recordOutcome() never throws.
         await this.recordOutcome("success", candidate.providerId, candidate.modelId, check.trialToken, startedAt);
-        return response;
+        // Only the engine knows which candidate won failover.
+        return { ...response, providerId: candidate.providerId };
       } catch (error) {
         // The real provider failure must be the reported cause even if bookkeeping fails —
         // recordOutcome() swallows its own errors.
@@ -214,7 +215,7 @@ export class DefaultRoutingEngine implements RoutingEngine {
       try {
         let result = first;
         while (!result.done) {
-          yield result.value;
+          yield result.value.type === "start" ? { ...result.value, providerId: candidate.providerId } : result.value;
           result = await iterator!.next();
         }
         return;

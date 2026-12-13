@@ -1,9 +1,10 @@
 # Multi-Tenant-LLM-Gateway-and-Policy-Proxy
 
-A self-hostable, provider-agnostic gateway that sits between applications and multiple LLM
-providers. Applications talk only to the gateway; it owns authentication, authorization, request
-enrichment, routing, streaming, rate limiting, budget/cost tracking, resilience, and
-observability — while staying independent of any single provider.
+A stateless, self-hostable, provider-agnostic gateway that sits between applications and multiple
+LLM providers. Applications talk only to the gateway, so they can switch providers without code
+changes. The gateway owns tenant isolation, authentication, authorization (RBAC), request
+enrichment, health-aware routing, SSE streaming with cancellation, rate limiting, budget/cost
+tracking, resilience, and observability — while staying independent of any single provider.
 
 Built with **Hexagonal (Ports & Adapters) architecture** and **Domain-Driven Design**: the
 `domain` and `application` layers depend only on interfaces, and every provider SDK, database
@@ -19,17 +20,17 @@ touches the business logic.
 
 | Area | What it does |
 |---|---|
-| **Multi-provider routing** | Routing strategies (manual, round-robin, weighted, health-aware, sticky) behind a single `ProviderPort`. Wired: Google Gemini, Groq. |
-| **Streaming** | SSE proxying of provider streams via a transport-agnostic `CanonicalStreamEvent` layer; a client disconnect aborts the upstream call. |
-| **Configuration service** | All dynamic config (routing, limits, budgets, enrichment) is read through one service — Postgres as source of truth, Redis read-through cache, pub/sub cache invalidation, **no restart** for any config change. |
-| **Authentication & RBAC** | JWT (human) + API key (machine) auth resolving to a tenant context; role/permission checks at organization and project scope. |
+| **Multi-provider routing** | Provider adapters behind a single `ProviderPort`; routing strategies (manual, round-robin, weighted, health-aware, sticky). Health-aware scoring steers traffic away from failing providers. Wired: Google Gemini, Groq. |
+| **Streaming** | SSE proxying of provider streams via a transport-agnostic `CanonicalStreamEvent` layer; a client disconnect cancels the upstream call. |
+| **Configuration service** | All dynamic config (routing, limits, budgets, enrichment) is read through one service — Postgres as source of truth, Redis read-through cache, pub/sub cache invalidation across instances, **zero-restart** config reloads. Resolves global → organization → project. |
+| **Tenant isolation, authentication & RBAC** | Organization → project tenancy. JWT (human) + Argon2id-hashed API key (machine) auth resolving to a tenant context; role/permission checks at organization and project scope. |
 | **Rate limiting** | Redis token-bucket algorithm behind a pluggable `RateLimitAlgorithm` port. |
-| **Budget enforcement** | Postgres cost ledger + Redis fast-path counters, reconciled by a background job. |
+| **Budget enforcement** | PostgreSQL cost ledger and budgets + Redis fast-path counters, reconciled by a background job. |
 | **Request enrichment** | Ordered, config-driven stage pipeline — system-prompt injection, compliance / topic deny-lists, PII redaction, pluggable content moderation. |
-| **Resilience** | Per-`(provider, model)` circuit breaker with Redis-shared state, exponential-backoff retries, active + passive health scoring. |
-| **Batch processing** | `202 Accepted` + job handle; a separate worker drains a Redis priority queue through the same routing path. |
+| **Resilience** | Per-`(provider, model)` circuit breaker with Redis-shared state (optimistic WATCH/MULTI/EXEC transitions, single-probe half-open trial), full-jitter exponential-backoff retries, active + passive health scoring. An open breaker fast-fails without calling the upstream. |
+| **Batch processing** | `202 Accepted` + job handle; a separate worker drains a Redis priority queue into a PostgreSQL job table, and workers claim jobs with `FOR UPDATE SKIP LOCKED` (lease-based re-claim of crashed workers' jobs, bounded attempts) through the same routing path. |
 | **Audit logging** | Append-only trail of every administrative mutation (INSERT/SELECT grants only). |
-| **Observability** | OpenTelemetry spans across the request path, Prometheus `/metrics`, structured JSON logs with secret redaction, `/health` · `/ready` · `/live` · `/version`. |
+| **Observability** | OpenTelemetry spans across the request path, Prometheus `/metrics`, Grafana dashboards (provisioned as code), structured JSON logs with secret redaction, `/health` · `/ready` · `/live` · `/version`. |
 
 ---
 
@@ -157,6 +158,8 @@ PostgreSQL + Redis + Groq). Verified working:
 - Enrichment pipeline — the compliance stage rejects a denied topic and passes others
 - Batch API — submit → Redis queue → worker drain → job execution → result persisted
 - Circuit breaker — full cycle: closed → open (fast-fail) → half-open → closed, reflected in the metrics gauge
+- Fault test — with the breaker open, requests failed fast in ~30 ms, versus ~600 ms for a call that
+  failed at the upstream provider
 - Prometheus metrics endpoints (API and worker)
 
 ---
